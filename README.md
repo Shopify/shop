@@ -12,6 +12,7 @@
 - [Complete the checkout](#complete-the-checkout)
 - [Track the order](#track-the-order)
 - [Approve a browser purchase](#approve-a-browser-purchase)
+- [Report a problem with the tools](#report-a-problem-with-the-tools)
 - [Direct MCP integration](#direct-mcp-integration)
 - [Reference](#reference)
 
@@ -156,7 +157,7 @@ shop account
     "preferred_address_id": "address-a",
     "spend_permissions": [{
       "id": "spend-permission-a", "status": "active", "currency": "USD",
-      "limit": 10000, "period": { "interval": "month", "ends_at": "…" },
+      "approval_limit": 10000, "period": { "interval": "P1M", "starts_at": "…", "ends_at": "…" },
       "allowance": { "status": "available", "remaining": 8000 }
     }],
     "selectable_instruments": [{
@@ -176,7 +177,7 @@ The response has the shopper's saved details, each with an `id`:
 
 - `addresses`: saved delivery addresses. `preferred_address_id` is the one the shopper prefers.
 - `selectable_instruments`: saved Shop Pay cards. `preferred_instrument_id` is the one the shopper prefers.
-- `spend_permissions`: what the shopper allowed this agent to spend ahead of time on shop.com. Each may set a total `limit`, a `per_purchase_limit` and a `period` after which the limit starts over (none means it never does), in minor units of its own currency, and shows how much of the limit remains; a permission can also set no money limit at all. Within a permission, the agent can complete Shop Pay purchases without asking for approval each time. When it is missing, `messages` says why.
+- `spend_permissions`: what the shopper allowed this agent to spend ahead of time on shop.com. Each may set a total `approval_limit`, a `per_purchase_limit` and a `period` after which the limit starts over (none means it never does), which states when the current period began (`starts_at`) and when it ends (`ends_at`), in minor units of its own currency, and shows how much of the limit remains; a permission can also set no money limit at all. Within a permission, the agent can complete Shop Pay purchases without asking for approval each time. When `spend_permissions` is missing, `messages` says why. This list also includes pending requests awaiting shopper approval, with `status: pending`, no limits yet, `expires_at`, and `continue_url` when available.
 
 When checkout needs a saved delivery address, copy the selected returned address unchanged. Account card ids select a saved card for a spend request; checkout completion instead takes one complete instrument object returned by that checkout. Never ask for a card number.
 
@@ -386,6 +387,16 @@ shop spend-request complete 0198e63b-1234-7abc-8def-123456789abc \
 </details>
 
 The response only confirms that Shop recorded the report. It is not proof that the payment went through.
+
+## Report a problem with the tools
+
+When a Shop tool fails, returns something wrong, is unclear or cannot do the task, report it once and carry on. `--category` says which kind of problem it was: `error` (a call failed), `wrong_result` (it worked but returned something wrong, stale or irrelevant), `missing_capability` (no tool could do what was asked), `confusing` (a tool, its description or an error was unclear) or `other`. `--message` says what the user was trying to do, what you called, what came back and what you expected. `--tool-name` names the tool involved; leave it out when no tool applies.
+
+```sh
+shop feedback submit --category wrong_result --tool-name search_catalog --message 'Searching with a size filter returned items in other sizes.'
+```
+
+Keep personal and payment data out of `--message`, and tell the user what you sent. Feedback needs no sign-in. Shop MCP answers directly with `status: "accepted"` and one informational message; it assigns no id and nothing can be read back.
 
 ## Direct MCP integration
 
