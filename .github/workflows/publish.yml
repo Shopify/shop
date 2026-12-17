@@ -19,7 +19,7 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     # The environment's required reviewer approves each publication.
     environment:
       name: npm-shop
@@ -118,7 +118,6 @@ jobs:
       # It must match this pack's identity and integrity. Do not republish it or reapply its dist-tag.
       - name: Ensure registry publication
         if: steps.plan.outputs.private == 'false'
-        id: registry
         env:
           TAG: ${{ steps.plan.outputs.tag }}
           VERSION: ${{ steps.plan.outputs.version }}
@@ -128,8 +127,8 @@ jobs:
           NPM_CONFIG_LOGLEVEL: verbose
         run: |
           node --input-type=module - <<'EOF'
-          import { appendFileSync, readFileSync } from 'node:fs';
-          import { execFileSync } from 'node:child_process';
+          import { readFileSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
           import { createHash } from 'node:crypto';
           import assert from 'node:assert/strict';
           const { VERSION: version, TAG: tag, TARBALL: tarball } = process.env;
@@ -168,28 +167,41 @@ jobs:
                 assert.ok(differing >= 0 && a[differing] > b[differing], 'publication would replace a newer or equal latest identity');
               }
             }
+            // The registry answers a publish with 202 and exit 0 long before the version can be read
+            // (about four minutes for 1.3.0), so the exit status is the acknowledgment and the
+            // visibility step below reads the version back. A rerun inside that window is refused
+            // as a duplicate of this exact version: the same acknowledgment, never a second publish.
             // --provenance fails instead of shipping without an attestation; scripts never run.
             // nosemgrep: disallow-npm-npx
-            execFileSync('npm', ['publish', tarball, '--access', 'public', '--ignore-scripts', '--provenance', '--tag', tag], { stdio: 'inherit' });
-            matches(await lookup(version));
+            const published = spawnSync('npm', ['publish', tarball, '--access', 'public', '--ignore-scripts', '--provenance', '--tag', tag], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+            if (published.error) throw published.error;
+            process.stdout.write(published.stdout || '');
+            process.stderr.write(published.stderr || '');
+            if (published.status !== 0) {
+              const duplicate = (published.stderr || '').includes(`You cannot publish over the previously published versions: ${version}.`);
+              assert.ok(published.status !== null && duplicate, 'npm publish failed');
+              console.log(`::notice::npm already holds @shopify/shop@${version}; its visibility is confirmed below.`);
+            }
           }
-          appendFileSync(process.env.GITHUB_OUTPUT, `existed=${existing !== null}\n`);
           EOF
 
-      # Check the exact tag's Release independently of npm. Draft-first keeps a new Release
-      # unpublished until the required asset is complete. Resume an interrupted draft or upload;
-      # preserve existing notes, and never clobber an asset or reset an existing Release's latest.
-      - name: Ensure Release and required tarball asset
+      # The Release is staged as an invisible draft with its tarball and published only after the
+      # registry shows the version (two steps down), so GitHub never announces a package it lacks.
+      # A write that answers with an object (the create) is verified from that object; a re-read
+      # right after it can omit the new draft. Only the upload answers with nothing, so it alone
+      # is read back, with a short bounded retry. Resume an interrupted draft or upload, and
+      # never clobber an asset.
+      - name: Stage Release draft and required tarball asset
         if: steps.plan.outputs.private == 'false'
+        id: stage
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.plan.outputs.tag }}
           VERSION: ${{ steps.plan.outputs.version }}
           TARBALL: ${{ steps.pack.outputs.tarball }}
-          NPM_EXISTED: ${{ steps.registry.outputs.existed }}
         run: |
           node --input-type=module - <<'EOF'
-          import { readFileSync, writeFileSync } from 'node:fs';
+          import { appendFileSync, readFileSync } from 'node:fs';
           import { execFileSync, spawnSync } from 'node:child_process';
           import { basename } from 'node:path';
           import assert from 'node:assert/strict';
@@ -204,6 +216,15 @@ jobs:
             assert.ok(Array.isArray(pages) && pages.every(Array.isArray));
             return pages.flat();
           };
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          async function settle(read, what) {
+            for (const delay of [0, 2_000, 4_000, 8_000, 16_000, 30_000]) {
+              if (delay) await sleep(delay);
+              const found = read();
+              if (found) return found;
+            }
+            assert.fail(`${what} not visible`);
+          }
           function findRelease() {
             const found = list(`${root}/releases`).filter((item) => item.tag_name === releaseTag);
             assert.ok(found.length <= 1, 'duplicate Release identity');
@@ -228,25 +249,28 @@ jobs:
               assert.equal(api(`${root}/commits/${release.target_commitish}`).sha, sha, 'draft targets another commit');
             }
           }
-          let release = findRelease();
-          if (!release) {
+          let release = findRelease(), created = false;
+          if (release) {
+            checkIdentity(release);
+          } else {
             hasMatchingTag(); // an existing conflicting tag must fail before creating a draft
             // Reuse the release commit's body; a merge carries it on its second parent.
             const parent = spawnSync('git', ['rev-parse', '--verify', '-q', 'HEAD^2'], { encoding: 'utf8' });
             if (parent.error) throw parent.error;
             assert.ok(parent.status === 0 || parent.status === 1, 'cannot read release parent');
-            const notes = ghNotes(parent.status === 0 ? parent.stdout.trim() : 'HEAD');
-            function ghNotes(commit) { return execFileSync('git', ['log', '-1', '--format=%b', commit], { encoding: 'utf8' }); }
-            const notesPath = `${process.env.RUNNER_TEMP}/notes.md`;
-            writeFileSync(notesPath, notes);
-            const args = ['release', 'create', releaseTag, '--draft', '--target', sha];
-            if (tag === 'next') args.push('--prerelease');
-            if (notes.trim()) args.push('--notes-file', notesPath); else args.push('--generate-notes');
-            gh(...args);
-            release = findRelease();
-            assert.ok(release, 'created Release not visible');
+            const notes = execFileSync('git', ['log', '-1', '--format=%b', parent.status === 0 ? parent.stdout.trim() : 'HEAD'], { encoding: 'utf8' });
+            // The title is the tag name, vX.Y.Z: unset, GitHub shows the tagged commit's subject.
+            const body = { tag_name: releaseTag, name: releaseTag, target_commitish: sha, draft: true, prerelease: tag === 'next' };
+            if (notes.trim()) body.body = notes; else body.generate_release_notes = true;
+            release = JSON.parse(execFileSync('gh', ['api', '--method', 'POST', `${root}/releases`, '--input', '-'], { input: JSON.stringify(body), encoding: 'utf8' }));
+            created = true;
+            assert.equal(release.tag_name, releaseTag);
+            assert.equal(release.name, releaseTag);
+            assert.equal(release.draft, true);
+            assert.equal(release.prerelease, tag === 'next', 'conflicting prerelease identity');
+            assert.equal(release.target_commitish, sha, 'draft targets another commit');
           }
-          checkIdentity(release);
+          assert.ok(Number.isInteger(release.id), 'Release id is not an integer');
           const bytes = readFileSync(tarball), filename = basename(tarball);
           function findAsset() {
             const found = list(`${root}/releases/${release.id}/assets`).filter((asset) => asset.name === filename);
@@ -259,23 +283,111 @@ jobs:
             const downloaded = execFileSync('gh', ['api', `${root}/releases/assets/${asset.id}`, '-H', 'Accept: application/octet-stream'], { maxBuffer: 64 * 1024 * 1024 });
             assert.ok(bytes.equals(downloaded), 'required asset has conflicting bytes');
           }
-          let asset = findAsset();
+          let asset = created ? undefined : findAsset();
           if (!asset) {
             gh('release', 'upload', releaseTag, tarball); // no --clobber
-            asset = findAsset();
-            assert.ok(asset, 'uploaded asset not visible');
+            // Our own upload: an entry that is not complete yet is still arriving, not a conflict.
+            asset = await settle(() => {
+              const found = findAsset();
+              return found?.state === 'uploaded' ? found : undefined;
+            }, 'uploaded asset');
           }
           checkAsset(asset);
-          if (release.draft) {
-            // Repairs never claim latest, even when a newer version has shipped since this run.
-            const body = { draft: false, target_commitish: sha, make_latest: tag === 'latest' && process.env.NPM_EXISTED === 'false' ? 'legacy' : 'false' };
-            execFileSync('gh', ['api', '--method', 'PATCH', `${root}/releases/${release.id}`, '--input', '-'], { input: JSON.stringify(body), stdio: ['pipe', 'inherit', 'inherit'] });
-            release = findRelease();
-            assert.ok(release, 'published Release not visible');
-            checkIdentity(release);
-            assert.equal(release.draft, false, 'Release remains a draft');
+          appendFileSync(process.env.GITHUB_OUTPUT, `release=${release.id}\ndraft=${release.draft}\n`);
+          console.log(`::notice::${releaseTag} is staged with ${filename}; it is published after the registry shows the version.`);
+          EOF
+
+      # The registry acknowledged the publish above; it only has to show it. About four minutes were observed
+      # on 1.3.0, so wait up to twelve before failing, which leaves the Release an unpublished draft
+      # and the run resumable. A cache-busting query keeps a CDN from replaying an early 404.
+      - name: Confirm registry visibility
+        if: steps.plan.outputs.private == 'false'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { readFileSync } from 'node:fs';
+          import { createHash } from 'node:crypto';
+          import assert from 'node:assert/strict';
+          const { VERSION: version, TARBALL: tarball } = process.env;
+          const integrity = `sha512-${createHash('sha512').update(readFileSync(tarball)).digest('base64')}`;
+          const base = 'https://registry.npmjs.org/@shopify%2Fshop';
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          async function lookup(attempt) {
+            const response = await fetch(`${base}/${version}?cache=${attempt}`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15_000) });
+            if (response.status === 404) return null;
+            assert.equal(response.status, 200, `registry returned ${response.status}`);
+            const document = await response.json();
+            assert.ok(document && typeof document === 'object' && !Array.isArray(document), 'registry returned a malformed document');
+            return document;
           }
-          console.log(`::notice::${releaseTag} and ${filename} have the intended identity and bytes.`);
+          const attested = (document) => document?.dist?.attestations?.provenance?.predicateType === 'https://slsa.dev/provenance/v1';
+          // Stop waiting at a readable version: its bytes are final, so a conflict fails now.
+          const readable = (document) => document !== null && (attested(document) || document.dist?.integrity !== integrity);
+          // A deadline, not a count of sleeps: request time and the last sleep are inside the twelve minutes.
+          const started = Date.now();
+          let document = null;
+          for (let attempt = 0, delay = 5_000; ; attempt += 1, delay = Math.min(delay * 2, 60_000)) {
+            document = await lookup(attempt);
+            const remaining = 720_000 - (Date.now() - started);
+            if (readable(document) || remaining <= 0) break;
+            await sleep(Math.min(delay, remaining));
+          }
+          assert.ok(document !== null, `npm acknowledged the publish but does not show @shopify/shop@${version} after ${Math.round((Date.now() - started) / 1000)} seconds; the Release stays a draft, so rerun this job once it appears`);
+          assert.equal(document.name, '@shopify/shop');
+          assert.equal(document.version, version);
+          assert.equal(document.dist?.integrity, integrity, 'npm version has conflicting tarball bytes');
+          assert.ok(attested(document), 'npm version has no provenance attestation');
+          console.log(`::notice::@shopify/shop@${version} is visible with its intended bytes and provenance.`);
+          EOF
+
+      # Publication is the commit point: this is the first step that makes the Release or its tag
+      # public. A rerun for an older version finishes its Release without taking the latest badge
+      # back: it goes to a version only when no published stable Release has a higher semver.
+      - name: Publish the Release
+        if: steps.plan.outputs.private == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE: ${{ steps.stage.outputs.release }}
+          DRAFT: ${{ steps.stage.outputs.draft }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import assert from 'node:assert/strict';
+          const { GITHUB_REPOSITORY: repo, GITHUB_SHA: sha, VERSION: version, TAG: tag, RELEASE: id, DRAFT: draft } = process.env;
+          const releaseTag = `v${version}`, root = `repos/${repo}`;
+          assert.ok(draft === 'true' || draft === 'false', 'staged Release state is missing');
+          assert.match(id, /^\d+$/, 'staged Release id is missing');
+          if (draft === 'false') {
+            console.log(`::notice::${releaseTag} is already published; nothing to publish.`);
+          } else {
+            const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' });
+            const pages = JSON.parse(gh('api', '--paginate', '--slurp', `${root}/releases?per_page=100`));
+            assert.ok(Array.isArray(pages) && pages.every(Array.isArray));
+            const stable = (name) => {
+              const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(name);
+              return match && match.slice(1).map(BigInt);
+            };
+            const mine = stable(releaseTag);
+            const newer = (item) => {
+              const other = stable(item.tag_name);
+              const differing = other && mine ? mine.findIndex((part, index) => part !== other[index]) : -1;
+              return differing >= 0 && other[differing] > mine[differing];
+            };
+            const claim = tag === 'latest' && mine !== null && !pages.flat().some((item) => !item.draft && !item.prerelease && newer(item));
+            const body = { draft: false, name: releaseTag, target_commitish: sha, make_latest: claim ? 'true' : 'false' };
+            const release = JSON.parse(execFileSync('gh', ['api', '--method', 'PATCH', `${root}/releases/${id}`, '--input', '-'], { input: JSON.stringify(body), encoding: 'utf8' }));
+            assert.equal(release.id, Number(id));
+            assert.equal(release.tag_name, releaseTag);
+            assert.equal(release.name, releaseTag);
+            assert.equal(release.draft, false, 'Release remains a draft');
+            assert.equal(release.prerelease, tag === 'next', 'conflicting prerelease identity');
+            assert.equal(release.target_commitish, sha, 'Release targets another commit');
+            console.log(`::notice::${releaseTag} is published${claim ? ' as the latest release' : ''}.`);
+          }
           EOF
 
       # ClawHub (clawhub.ai/shopify/skills/shop) keeps a copy of skills/shop per version and cannot
